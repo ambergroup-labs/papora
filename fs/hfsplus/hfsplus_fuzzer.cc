@@ -124,5 +124,5 @@ void hfsplus_fuzzer::decompress(const void *meta_buffer, void *out_ptr, size_t l
     if (checksum && rec.rec_type == TYPE_VH) fix_header(m);
     memcpy(U8P(ptr) + rec.offset_to_image, m, rec.length);
   }
-  if (out_ptr) msync(out_ptr, len, MS_SYNC);
+  // no msync(): the executor reads the mapping through the page cache (see fs/ntfs3)
 }

@@ -2285,7 +2285,6 @@ static u8 run_target(char** argv, u32 timeout) {
    is unlinked and a new one is created. Otherwise, out_fd is rewound and
    truncated. */
 
-static u8* papora_pre_image;       /* image exactly as given to the last run */
 extern size_t mutate_file_size;
 
 static void write_to_testcase(void* mem, u32 len) {
@@ -2294,8 +2293,8 @@ static void write_to_testcase(void* mem, u32 len) {
   if (fsfuzz_mode) {
     /* first decompress image*/
     wrapper_decompress(mem, mutate_file, meta_size);
-    if (!papora_pre_image) papora_pre_image = ck_alloc(mutate_file_size);
-    memcpy(papora_pre_image, mutate_file, mutate_file_size);
+    /* The executor works on a private copy of the image, so mutate_file is
+       still what this run was given when a crash is saved: no copy needed. */
     //if (image_file) wrapper_overwrite_to_file(image_file, 0, meta_size);
     //if (image_file) wrapper_sync_to_file(image_file);
     /* second flush syscalls to file */
@@ -3213,13 +3212,13 @@ static u8 save_if_interesting(char** argv, void* mem, u32 len, u8 fault) {
   ck_write(fd, mem, len, fn);
   close(fd);
 
-  if (fsfuzz_mode && papora_pre_image) {
+  if (fsfuzz_mode && mutate_file) {
     static u32 saved_imgs;
     u8* lim = getenv("PAPORA_CRASH_IMGS");
     if (saved_imgs++ < (lim ? atoi(lim) : 30)) {
       u8* ifn = alloc_printf("%s.img", fn);
       fd = open(ifn, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-      if (fd >= 0) { ck_write(fd, papora_pre_image, mutate_file_size, ifn); close(fd); }
+      if (fd >= 0) { ck_write(fd, mutate_file, mutate_file_size, ifn); close(fd); }
       ck_free(ifn);
     }
   }

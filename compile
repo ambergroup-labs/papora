@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # Build papora against the LKL port of Linux 7.4 (lkl/ = v7.4 + arch/lkl).
 
-import sys, argparse, os, subprocess
+import sys, argparse, os, shutil, subprocess
 
 # fs type -> (source dir to instrument, LKL kernel config)
 supported = {
@@ -33,9 +33,15 @@ if __name__ == '__main__':
     sh('make -C ff-gcc')
 
     # step 2. LKL (KASAN kernel-wide, edge coverage on the target fs only)
+    # linux-7.4/configs is the source of the kernel configs: refresh the copy in the kernel tree
+    cfg_src = os.path.join(top, 'linux-7.4', 'configs', kconfig)
+    cfg_dst = os.path.join(top, 'lkl', 'arch', 'lkl', 'configs', kconfig)
+    cfg_changed = not os.path.exists(cfg_dst) or open(cfg_src).read() != open(cfg_dst).read()
+    if cfg_changed:
+        shutil.copyfile(cfg_src, cfg_dst)
     stamp = os.path.join(top, 'lkl', '.papora-fstype')
     last = open(stamp).read().strip() if os.path.exists(stamp) else None
-    if args.c or last != args.type:
+    if args.c or last != args.type or cfg_changed:
         sh('make -C lkl/tools/lkl clean-conf >/dev/null 2>&1 || true')
         sh('make -C lkl ARCH=lkl mrproper')
     open(stamp, 'w').write(args.type)
@@ -44,6 +50,7 @@ if __name__ == '__main__':
 
     # step 3. AFL variants, runtime and executors
     sh('cd core && make clean-fuzzers && make')
+    sh('gcc -O2 -Wall -o utils/fsrv-bench utils/fsrv-bench.c')
     os.makedirs('fuzzers', exist_ok=True)
     for b in ('fsfuzz', 'executor', 'combined', 'poc'):
         sh('mv core/%s fuzzers/%s-%s' % (b, args.type, b))

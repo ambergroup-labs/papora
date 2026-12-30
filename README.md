@@ -7,6 +7,13 @@ Papora now targets Linux 7.4 and also supports ntfs, exFAT, F2FS, HFS+ and UDF. 
 The `lkl` submodule is a Linux 7.4 tree; use the initial commit of this repository for Linux 6.0. The steps
 below describe the original 6.0 setup, and seeds and afl-fuzz options still work the same way.
 
+The executors boot the kernel once and fork per test case (coroutine LKL host, virtual clock, private
+copy-on-write disk). Booting used to take about 80% of every execution. In a 5-minute ntfs3 run on one
+core this gave 45,001 executions and 466 paths instead of 1,348 and 94, with 100% stability instead of
+95% (measured in an emulated x86-64 container; re-measure on a native host). Details and the benchmark tool are in
+[linux-7.4/README.md](linux-7.4/README.md#how-a-test-case-is-executed). Keep the image given to `-g` on
+tmpfs (`/dev/shm`); `utils/fuzz.sh` does that by default.
+
 ### Tested Environment (Linux 6.0)
 - OS: Ubuntu 20.04 LTS
 - clang 6.0.0

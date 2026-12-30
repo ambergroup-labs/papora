@@ -9,3 +9,4 @@
 *.o
 __pycache__
 fs/*/*_standalone
+/utils/fsrv-bench

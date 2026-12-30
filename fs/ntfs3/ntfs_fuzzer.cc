@@ -363,7 +363,7 @@ void ntfs_fuzzer::decompress(const void *meta_buffer, void *out_ptr, size_t len,
     memcpy(U8P(ptr) + rec.offset_to_image,
            U8P(meta_buffer) + rec.offset_to_meta_file, rec.length);
   }
-  // if not to image_buffer_, we need to call msync to flush the modifications
-  if (out_ptr)
-    msync(out_ptr, len, MS_SYNC);
+  // No msync(): the executor maps the same file, so it sees these bytes through
+  // the page cache at once. MS_SYNC forced a disk write on every execution
+  // whenever the image was not on tmpfs.
 }

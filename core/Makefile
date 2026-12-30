@@ -41,28 +41,32 @@ afl:
 kafl-llvm-rt.o: afl-image/llvm_mode/kafl-llvm-rt.o.c
 	$(CC) -O2 -g -w -Iafl-image -c -o $@ $<
 
+# fork-friendly LKL host: coroutine threads, virtual clock, private memory disk
+papora_host.o: papora_host.c papora_host.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 clean-fuzzers:
-	rm -f executor combined fsfuzz poc lkl_mkseed executor.o combined.o poc.o kafl-llvm-rt.o
+	rm -f executor combined fsfuzz poc lkl_mkseed executor.o combined.o poc.o kafl-llvm-rt.o papora_host.o
 
 %.o: %.cpp
 	#@echo "append $(CXXFLAGS_$@) for $@"
 	$(CXX) $(CXXFLAGS) $(CXXFLAGS_$@) -fPIC -c -o $@ $<
 
 # executor (CPP)
-executor: executor.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
+executor: executor.o Image.o Program.o Utils.o Constants.o papora_host.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	# order matters
 	$(CXX) $^ $(LDLIBS) -o $@
 
 # combined (CPP)
-combined: combined.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
+combined: combined.o Image.o Program.o Utils.o Constants.o papora_host.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	$(CXX) $^ $(LDLIBS) -o $@
 
 # fsfuzz (C)
-fsfuzz: fsfuzz.c ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
+fsfuzz: fsfuzz.c papora_host.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
 
 # poc (CPP)
-poc: poc.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
+poc: poc.o Image.o Program.o Utils.o Constants.o papora_host.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	$(CXX) $(CXXFLAGS) -o $@ $^ -ldl -lrt -pthread
 
 # seed builder: fills a freshly formatted image through LKL
