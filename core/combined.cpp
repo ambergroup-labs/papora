@@ -16,21 +16,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <linux/userfaultfd.h>
-#include <poll.h>
-#include <pthread.h>
-
 #include <vector>
 
 #include "Program.hpp"
 #include "executor.hpp"
-
-#define PAGE_SIZE 4096
-#define errExit(msg)    \
-  do {                  \
-    perror(msg);        \
-    exit(EXIT_FAILURE); \
-  } while (0)
+#include "papora_host.h"
 
 static const char doc_executor[] = "File system fuzzing executor";
 static const char args_doc_executor[] = "-t fstype -i fsimage -p program";
@@ -117,192 +107,83 @@ static void close_active_fds(Program *prog) {
   }
 }
 
-/*
-static void activity() {
-
-        static int buf[8192];
-        long params[6];
-
-        char filename[] = ".";
-
-        params[0] = (long)(&filename);
-        params[1] = O_RDONLY | O_DIRECTORY;
-        params[2] = 0;
-
-        // int fd = lkl_sys_open("foo/bar/baz", O_RDONLY, 0);
-        int fd = papora_syscall(SYS_open, params);
-        printf("%d\n", fd);
-        if (fd >= 0) {
-                lkl_sys_read(fd, (char *)buf, 1384);
-        }
-        lkl_sys_close(fd);
-        printf("%s\n", buf);
-
-}
-*/
-
-struct arg_struct {
-  long uffd;
-  unsigned long base;
-  void *buffer;
-};
-
-void *fault_handler_thread(void *arg) {
-  struct arg_struct *args = (struct arg_struct *)arg;
-  long uffd = args->uffd;
-  void *buffer = args->buffer;
-  unsigned long base = args->base;
-  static struct uffd_msg msg;
-  struct uffdio_copy uffdio_copy;
-  ssize_t nread;
-
-  for (;;) {
-    struct pollfd pollfd;
-    int nready;
-    pollfd.fd = uffd;
-    pollfd.events = POLLIN;
-    nready = poll(&pollfd, 1, -1);
-    if (nready == -1) errExit("poll");
-
-    nread = read(uffd, &msg, sizeof(msg));
-    if (nread == 0 || nread == -1) {
-      fprintf(stderr, "error read on userfaultfd!\n");
-      _exit(1);
-    }
-
-    unsigned long offset =
-        (msg.arg.pagefault.address & ~(PAGE_SIZE - 1)) - base;
-    uffdio_copy.src = (unsigned long)(buffer) + offset;
-    uffdio_copy.dst =
-        (unsigned long)msg.arg.pagefault.address & ~(PAGE_SIZE - 1);
-    uffdio_copy.len = PAGE_SIZE;
-    uffdio_copy.mode = 0;
-    uffdio_copy.copy = 0;
-    if (ioctl(uffd, UFFDIO_COPY, &uffdio_copy) == -1) _exit(1);
-  }
-}
-
-void *userfault_init(void *image_buffer, size_t size) {
-  long uffd;
-  size_t len = size;
-  pthread_t thr;
-  struct uffdio_register uffdio_register;
-  struct uffdio_api uffdio_api;
-
-  uffd = syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
-  if (uffd == -1) errExit("userfaultfd");
-  uffdio_api.api = UFFD_API;
-  uffdio_api.features = 0;
-  if (ioctl(uffd, UFFDIO_API, &uffdio_api) == -1) errExit("ioctl-UFFDIO_API");
-
-  void *buffer = mmap(NULL, len, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (buffer == MAP_FAILED) errExit("mmap");
-
-  uffdio_register.range.start = (unsigned long)buffer;
-  uffdio_register.range.len = len;
-  uffdio_register.mode = UFFDIO_REGISTER_MODE_MISSING;
-  if (ioctl(uffd, UFFDIO_REGISTER, &uffdio_register) == -1)
-    errExit("register uffd");
-
-  static struct arg_struct args;
-  args.buffer = image_buffer;
-  args.uffd = uffd;
-  args.base = (unsigned long)buffer;
-  int s = pthread_create(&thr, NULL, fault_handler_thread, (void *)(&args));
-  if (s != 0) errExit("pthread_create");
-
-  return buffer;
-}
-
 extern "C" void __afl_manual_init(void **buffer, size_t *size);
-// extern "C" void output_edges(void);
 extern uint32_t __afl_in_trace;
 
+static void start_forkserver(void) {
+  __afl_manual_init(NULL, NULL);
+}
+
+/*
+ * Boot once, fork per test case.
+ *
+ * The kernel is booted and the device node and mount point are created before
+ * the fork server starts, so a test case costs a fork, the mount, the program
+ * and the umount. The child exits without halting the kernel.
+ *
+ * With PAPORA_PTHREAD_HOST=1 the stock pthread host is used; a booted kernel
+ * does not survive fork() there, so the fork server starts before the boot as
+ * it used to.
+ */
 int main(int argc, char **argv) {
   struct lkl_disk disk;
   long ret;
   char mpoint[32];
   unsigned int disk_id;
 
-  void *image_buffer;
-  size_t size;
-  struct stat st;
-
   if (argp_parse(&argp_executor, argc, argv, 0, 0, &cla) < 0) return -1;
 
-  papora_hook_lkl(cla.printk);
-
-  const char *mount_options = NULL;
-  if (!strcmp(cla.fsimg_type, "btrfs"))
-    mount_options = "thread_pool=1";
-  else if (!strcmp(cla.fsimg_type, "gfs2"))
-    mount_options = "acl";
-  else if (!strcmp(cla.fsimg_type, "reiserfs"))
-    mount_options = "acl,user_xattr";
-  else if (!strcmp(cla.fsimg_type, "f2fs"))
-    mount_options = "acl,user_xattr,background_gc=off,nodiscard,noflush_merge";
-  else if (!strcmp(cla.fsimg_type, "ext4"))
-    mount_options = "errors=remount-ro";
-  else if (!strcmp(cla.fsimg_type, "ntfs3"))
-    mount_options = "acl,force";
-  else if (!strcmp(cla.fsimg_type, "ntfs"))
-    mount_options = "acl";
-
-  if (!cla.fsimg_path) {
-    __afl_manual_init(&image_buffer, &size);
-  } else {
-    __afl_manual_init(NULL, NULL);
-    lstat(cla.fsimg_path, &st);
-    int fd = open(cla.fsimg_path, O_RDWR);
-    if (fd < 0) return -1;
-    image_buffer =
-        mmap(0, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-    close(fd);
-    size = st.st_size;
-  }
-
-  disk.fd = open(cla.fsimg_path, O_RDWR);
-  if (disk.fd == -1) {
-    fprintf(stderr, "can't open fsimg %s: %s\n", cla.fsimg_path,
-    strerror(errno));
+  if (!cla.fsimg_path || !cla.fsimg_type || !cla.prog_path) {
+    fprintf(stderr, "usage: -t fstype -i fsimage -p program [-v]\n");
     return -1;
   }
-  disk.ops = NULL;
-  //disk.buffer = userfault_init(image_buffer, size);
-  //disk.capacity = size;
+
+  papora_hook_lkl(cla.printk);
+  papora_host_install();
+
+  const char *mount_options = papora_mount_options(cla.fsimg_type);
+
+  if (!papora_host_forkable()) start_forkserver();
+
+  if (papora_disk_open(cla.fsimg_path, &disk) < 0) {
+    fprintf(stderr, "can't open fsimg %s: %s\n", cla.fsimg_path, strerror(errno));
+    return -1;
+  }
 
   lkl_init(&lkl_host_ops);
 
   ret = lkl_disk_add(&disk);
   if (ret < 0) {
     fprintf(stderr, "can't add disk: %s\n", lkl_strerror(ret));
-    lkl_sys_halt();
     return -1;
   }
   disk_id = ret;
 
-  lkl_start_kernel("kasan.fault=panic panic_on_warn=1 %s", getenv("PAPORA_LKL_CMDLINE") ? getenv("PAPORA_LKL_CMDLINE") : "mem=128M");
+  lkl_start_kernel("%s", papora_cmdline());
+
+  ret = papora_mount_prepare(disk_id, cla.part, mpoint, sizeof(mpoint));
+  if (ret) {
+    fprintf(stderr, "can't prepare the mount: %s\n", lkl_strerror(ret));
+    return -1;
+  }
+
+  papora_fork_point(start_forkserver, cla.fsimg_type, mount_options);
 
   __afl_in_trace = 1;
 
-  ret = lkl_mount_dev(disk_id, cla.part, cla.fsimg_type, 0, mount_options,
-                      mpoint, sizeof(mpoint));
+  ret = papora_mount(cla.fsimg_type, 0, mount_options);
   if (ret) {
     fprintf(stderr, "can't mount disk: %s\n", lkl_strerror(ret));
-    lkl_sys_halt();
-    return -1;
+    papora_finish();
   }
 
   ret = lkl_sys_chdir(mpoint);
   if (ret) {
     fprintf(stderr, "can't chdir to %s: %s\n", mpoint, lkl_strerror(ret));
-    lkl_umount_dev(disk_id, cla.part, 0, 1000);
-    lkl_sys_halt();
-    return -1;
+    papora_umount();
+    papora_finish();
   }
 
-  // activity();
   Program *prog = Program::deserialize(cla.prog_path, true);
   for (Syscall *syscall : prog->syscalls) {
     exec_syscall(prog, syscall);
@@ -311,16 +192,10 @@ int main(int argc, char **argv) {
 
   ret = lkl_sys_chdir("/");
 
-  lkl_umount_dev(disk_id, cla.part, 0, 1000);
+  papora_umount();
 
   __afl_in_trace = 0;
 
-  lkl_disk_remove(disk);
-  lkl_sys_halt();
-
-  munmap(image_buffer, size);
-
-  // output_edges();
-
+  papora_finish();
   return 0;
 }

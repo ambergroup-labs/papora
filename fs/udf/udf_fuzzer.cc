@@ -173,5 +173,5 @@ void udf_fuzzer::decompress(const void *meta_buffer, void *out_ptr, size_t len, 
     if (checksum && rec.rec_type == TYPE_TAG) fix_tag(m, &seed_meta[rec.offset_to_meta_file]);
     memcpy(U8P(ptr) + rec.offset_to_image, m, rec.length);
   }
-  if (out_ptr) msync(out_ptr, len, MS_SYNC);
+  // no msync(): the executor reads the mapping through the page cache (see fs/ntfs3)
 }

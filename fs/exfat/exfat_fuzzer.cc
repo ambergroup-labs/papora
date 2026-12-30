@@ -176,5 +176,5 @@ void exfat_fuzzer::decompress(const void *meta_buffer, void *out_ptr, size_t len
     if (checksum) fix_checksum(rec, meta_buffer);
     memcpy(U8P(ptr) + rec.offset_to_image, U8P(meta_buffer) + rec.offset_to_meta_file, rec.length);
   }
-  if (out_ptr) msync(out_ptr, len, MS_SYNC);
+  // no msync(): the executor reads the mapping through the page cache (see fs/ntfs3)
 }

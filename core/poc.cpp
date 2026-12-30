@@ -22,6 +22,7 @@
 
 #include "Program.hpp"
 #include "executor.hpp"
+#include "papora_host.h"
 
 #define PAGE_SIZE 4096
 #define errExit(msg)    \
@@ -280,43 +281,56 @@ int main(int argc, char **argv) {
   if (load_seed_image() < 0) return -1;
   if (write_to_testcase() < 0) return -1;
   papora_hook_lkl(cla.printk);
+  papora_host_install();
 
-  __afl_manual_init(NULL, NULL);
-  disk.fd = open(cla.mutate_path, O_RDWR);
-  if (disk.fd == -1) {
-    fprintf(stderr, "can't open mutate image %s: %s\n", cla.mutate_path,
+  /* Same sequence as a fuzzing run: boot on the seed image, warm up, settle,
+     then mount the test image. The kernel works on a private copy, so the
+     image written to -g stays exactly what the fuzzer fed to the kernel. */
+  if (papora_disk_open(cla.fsimg_path, &disk) < 0) {
+    fprintf(stderr, "can't open seed image %s: %s\n", cla.fsimg_path,
     strerror(errno));
     return -1;
   }
-  disk.ops = NULL;
 
   lkl_init(&lkl_host_ops);
 
   ret = lkl_disk_add(&disk);
   if (ret < 0) {
     fprintf(stderr, "can't add disk: %s\n", lkl_strerror(ret));
-    lkl_sys_halt();
     return -1;
   }
   disk_id = ret;
 
-  lkl_start_kernel("kasan.fault=panic panic_on_warn=1 %s", getenv("PAPORA_LKL_CMDLINE") ? getenv("PAPORA_LKL_CMDLINE") : "mem=128M");
+  lkl_start_kernel("%s", papora_cmdline());
+
+  ret = papora_mount_prepare(disk_id, cla.part, mpoint, sizeof(mpoint));
+  if (ret) {
+    fprintf(stderr, "can't prepare the mount: %s\n", lkl_strerror(ret));
+    return -1;
+  }
+
+  if (papora_host_forkable()) {
+    papora_warmup(cla.fsimg_type, mount_options);
+    papora_settle();
+  }
+  if (papora_disk_switch(cla.mutate_path) < 0) {
+    fprintf(stderr, "can't open mutate image %s: %s\n", cla.mutate_path,
+    strerror(errno));
+    return -1;
+  }
 
   __afl_in_trace = 1;
 
-  ret = lkl_mount_dev(disk_id, cla.part, cla.fsimg_type, 0, mount_options,
-                      mpoint, sizeof(mpoint));
+  ret = papora_mount(cla.fsimg_type, 0, mount_options);
   if (ret) {
     fprintf(stderr, "can't mount disk: %s\n", lkl_strerror(ret));
-    lkl_sys_halt();
     return -1;
   }
 
   ret = lkl_sys_chdir(mpoint);
   if (ret) {
     fprintf(stderr, "can't chdir to %s: %s\n", mpoint, lkl_strerror(ret));
-    lkl_umount_dev(disk_id, cla.part, 0, 1000);
-    lkl_sys_halt();
+    papora_umount();
     return -1;
   }
 
@@ -328,12 +342,11 @@ int main(int argc, char **argv) {
 
   ret = lkl_sys_chdir("/");
 
-  lkl_umount_dev(disk_id, cla.part, 0, 1000);
+  papora_umount();
 
   __afl_in_trace = 0;
 
-  lkl_disk_remove(disk);
-  lkl_sys_halt();
   printf("all done\n");
+  papora_finish();
   return 0;
 }

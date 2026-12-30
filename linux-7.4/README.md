@@ -36,17 +36,55 @@ and writes the istat file:
 
 Environment variables:
 
-* `PAPORA_LKL_CMDLINE`: kernel command line, e.g. `mem=64M stack_depot_disable=on` (~15% faster).
+* `PAPORA_LKL_CMDLINE`: kernel command line (default `mem=128M`).
 * `PAPORA_PANIC_DIR`: directory that receives the kernel log of runs that die, one file per distinct
   failure.
 * `PAPORA_CRASH_IMGS`: how many crash/hang images each instance keeps (default 30).
 * `PAPORA_KEEP_STATE=1`: `<fs>-poc` replays on the image given with `-g` instead of resetting it.
+* `PAPORA_NO_WARMUP=1`: skip the warm-up mount in the fork server (see below).
+* `PAPORA_PTHREAD_HOST=1`: use the stock pthread LKL host. The kernel is then booted for every
+  test case again; only useful to compare against the old behaviour.
+* `IMGDIR`, `TMOUT` (for `utils/fuzz.sh`): where the per-instance working image lives (default
+  `/dev/shm`) and the afl-fuzz timeout in ms (default 1000).
 
-Papora only rewrites metadata blocks between runs, so other changes leak from run to run and a saved
-testcase alone often does not reproduce. afl-fuzz therefore saves the pre-run image as `<crash>.img`:
+## How a test case is executed
 
-    cp '<crash>.img' r.img
-    PAPORA_KEEP_STATE=1 ./fuzzers/exfat-poc -t exfat -s fs/exfat/exfat_wrapper.so \
+The executors (`<fs>-combined`, `<fs>-executor`, `<fs>-fsfuzz`) boot the kernel **once**, before the
+fork server starts. A test case costs a `fork()`, the mount, the program and the umount.
+
+* **Coroutine host** (`core/papora_host.c`). The stock LKL host runs every kernel thread on a
+  pthread, and `fork()` keeps only the calling thread, so a booted kernel could not be forked. The
+  papora host runs kernel threads as coroutines on one host thread.
+* **Virtual time.** The kernel clock advances a little on every clock read and jumps to the next
+  timer when all threads are blocked. Nothing sleeps for real, and timing no longer depends on
+  machine load. The clock starts at a fixed date, so timestamps are the same in every run.
+* **Private disk.** The kernel works on a copy-on-write mapping of the working image. Its writes
+  never reach the file, so every run starts from exactly what afl-fuzz wrote, and a saved test case
+  reproduces without the `<crash>.img` file. afl-fuzz still saves that file; the kernel command line,
+  the warm-up and the clock are the same in `<fs>-poc`, so use poc to reproduce.
+* **Warm-up.** Under afl-fuzz the seed image is mounted and unmounted once before the fork server
+  starts, so first-use setup of the file system is not repeated by every child. Deferred kernel
+  work is then run to completion and the block device cache is emptied; otherwise children would
+  inherit cached blocks of the old image.
+* **No shutdown.** The child exits after the umount instead of halting the kernel.
+* **Hangs.** If every kernel thread is blocked and no timer is armed, the run aborts at once with
+  `papora-host: deadlock`. The configs enable the hung-task detector with panic, so a task stuck
+  for 120 virtual seconds ends the run with a kernel report instead of waiting for the afl-fuzz
+  timeout. Busy loops still need the timeout.
+
+`utils/fsrv-bench` drives an executor through the fork-server protocol without afl-fuzz:
+
+    gcc -O2 -o utils/fsrv-bench utils/fsrv-bench.c
+    cp images/ntfs.img /dev/shm/m.img
+    utils/fsrv-bench 500 -- fuzzers/ntfs3-combined -t ntfs3 -p prog/open_read0 -i /dev/shm/m.img
+
+It prints executions per second and the number of distinct coverage maps. For an unchanged input
+that number must be 1. `FSRV_FLIP=/dev/shm/m.img:3` inverts a byte of the image halfway through
+and checks that the coverage changes, i.e. that children really read the current image.
+
+To reproduce a crash:
+
+    ./fuzzers/exfat-poc -t exfat -s fs/exfat/exfat_wrapper.so \
         -i images/exfat.img -g r.img -p '<crash>' -v
 
 ## LKL for v7.4
@@ -83,7 +121,9 @@ The submodule was made with `make-lkl-7.4.sh`; you only need the script to recre
 * **Fixes**: `sync_fuzzers()` mapped imported testcases read-only although the image wrapper writes to
   them, so parallel instances crashed at their first sync; `UR(0)` divided by zero.
 
-Known gaps: LKL is always `!SMP`, so races are out of scope.
+Known gaps: LKL is always `!SMP`, so races are out of scope. `core/afl-image` still
+calls the image wrappers with the old two-argument `decompress()` and does not work with the current
+wrappers; use `core/afl-image-syscall`.
 
 ## Dropping known warnings (`quiet/`)
 
