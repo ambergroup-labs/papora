@@ -1,5 +1,5 @@
 ALL = ff-gcc
-CXXFLAGS = -std=c++11
+CXXFLAGS = -std=c++11 -O2
 
 all: $(ALL)
 

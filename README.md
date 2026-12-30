@@ -1,7 +1,13 @@
 Fuzzing the Latest NTFS in Linux with Papora:An Empirical Study
 ===========================================
 
-### Tested Environment
+### Linux 7.4
+Papora now targets Linux 7.4 and also supports ntfs, exFAT, F2FS, HFS+ and UDF. See
+[linux-7.4/README.md](linux-7.4/README.md) for how to build the kernel tree and run each target.
+`./compile` no longer builds the Linux 6.0 `lkl` submodule; use the initial commit for that. The steps
+below describe the original 6.0 setup, and seeds and afl-fuzz options still work the same way.
+
+### Tested Environment (Linux 6.0)
 - OS: Ubuntu 20.04 LTS
 - clang 6.0.0
 - gcc 9.4.0

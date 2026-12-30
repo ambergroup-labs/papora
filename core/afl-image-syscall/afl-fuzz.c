@@ -368,7 +368,7 @@ static inline u32 UR(u32 limit) {
     rand_cnt = (RESEED_RNG / 2) + (seed[1] % RESEED_RNG);
   }
 
-  return random() % limit;
+  return limit ? random() % limit : 0;
 }
 
 /* Shuffle an array of pointers. Might be slightly biased. */
@@ -2285,12 +2285,17 @@ static u8 run_target(char** argv, u32 timeout) {
    is unlinked and a new one is created. Otherwise, out_fd is rewound and
    truncated. */
 
+static u8* papora_pre_image;       /* image exactly as given to the last run */
+extern size_t mutate_file_size;
+
 static void write_to_testcase(void* mem, u32 len) {
   s32 fd = out_fd;
 
   if (fsfuzz_mode) {
     /* first decompress image*/
     wrapper_decompress(mem, mutate_file, meta_size);
+    if (!papora_pre_image) papora_pre_image = ck_alloc(mutate_file_size);
+    memcpy(papora_pre_image, mutate_file, mutate_file_size);
     //if (image_file) wrapper_overwrite_to_file(image_file, 0, meta_size);
     //if (image_file) wrapper_sync_to_file(image_file);
     /* second flush syscalls to file */
@@ -3207,6 +3212,17 @@ static u8 save_if_interesting(char** argv, void* mem, u32 len, u8 fault) {
   if (fd < 0) PFATAL("Unable to create '%s'", fn);
   ck_write(fd, mem, len, fn);
   close(fd);
+
+  if (fsfuzz_mode && papora_pre_image) {
+    static u32 saved_imgs;
+    u8* lim = getenv("PAPORA_CRASH_IMGS");
+    if (saved_imgs++ < (lim ? atoi(lim) : 30)) {
+      u8* ifn = alloc_printf("%s.img", fn);
+      fd = open(ifn, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd >= 0) { ck_write(fd, papora_pre_image, mutate_file_size, ifn); close(fd); }
+      ck_free(ifn);
+    }
+  }
 
   ck_free(fn);
 
@@ -6518,7 +6534,7 @@ static void sync_fuzzers(char** argv) {
 
       if (st.st_size && st.st_size <= MAX_FILE) {
         u8 fault;
-        u8* mem = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        u8* mem = mmap(0, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
 
         if (mem == MAP_FAILED) PFATAL("Unable to mmap '%s'", path);
 

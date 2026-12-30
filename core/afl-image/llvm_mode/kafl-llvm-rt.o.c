@@ -165,11 +165,16 @@ void __afl_manual_init_syscall(void) {
   }
 }
 
-/*
-void __sanitizer_cov_trace_pc() {
-  unsigned long location = _RET_IP_;
-  log_addr(location);
-  ++__afl_area_ptr[(location ^ __afl_prev_loc) & (MAP_SIZE - 1)];
-  __afl_prev_loc = location >> 1;
+
+
+/* PAPORA-7.4: edge coverage callback for objects built with
+   -fsanitize-coverage=trace-pc (see ff-gcc). Only counts between the mount
+   and the umount (__afl_in_trace), like the old LLVM pass did. The location is
+   taken relative to this object so that it does not depend on ASLR. */
+void __sanitizer_cov_trace_pc(void) {
+  if (!__afl_in_trace) return;
+  unsigned long loc = _RET_IP_ - (unsigned long)&__sanitizer_cov_trace_pc;
+  u16 cur = (u16)((loc * 0x9E3779B97F4A7C15UL) >> 48);
+  __afl_area_ptr[cur ^ __afl_prev_loc]++;
+  __afl_prev_loc = cur >> 1;
 }
-*/

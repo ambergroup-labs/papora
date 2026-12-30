@@ -1,50 +1,49 @@
-#!/usr/bin/python
+#!/usr/bin/python3
+# Build papora against the LKL port of Linux 7.4 (lkl/ = v7.4 + arch/lkl).
 
-import sys, argparse, errno, os, shutil, subprocess
+import sys, argparse, os, subprocess
 
-supported = ['ntfs3']
+# fs type -> (source dir to instrument, LKL kernel config)
+supported = {
+    'ntfs3': ('fs/ntfs3/', 'papora_ntfs3_defconfig'),
+    'ntfs':  ('fs/ntfs/',  'papora_ntfs_defconfig'),
+    'exfat': ('fs/exfat/', 'papora_exfat_defconfig'),
+    'f2fs':  ('fs/f2fs/',  'papora_f2fs_defconfig'),
+    'hfsplus': ('fs/hfsplus/', 'papora_hfsplus_defconfig'),
+    'udf': ('fs/udf/', 'papora_udf_defconfig'),
+}
+
+def sh(cmd):
+    subprocess.check_call(cmd, shell=True)
 
 if __name__ == '__main__':
-  parser = argparse.ArgumentParser()
-  parser.add_argument('-t', dest='type')
-  parser.add_argument('-c', action='store_true')
-  # parser.add_argument('-o', dest='object')
-  
-  args = parser.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-t', dest='type')
+    parser.add_argument('-c', action='store_true', help='clean build')
+    parser.add_argument('-j', dest='jobs', default=str(os.cpu_count() or 8))
+    args = parser.parse_args()
 
-  if args.type is None or args.type not in supported:
-    print('Please set valid type')
-    sys.exit(1)
+    if args.type not in supported:
+        print('Please set valid type: %s' % ', '.join(supported))
+        sys.exit(1)
+    src_dir, kconfig = supported[args.type]
+    top = os.path.dirname(os.path.realpath(__file__))
 
-  # if args.object is None or args.object not in ['fsfuzz', 'executor']:
-  #   print 'Please set valid object'
-  #   sys.exit(1)
+    # step 1. compiler wrapper
+    sh('make -C ff-gcc')
 
-  # copy config
-  #subprocess.call('cp -f %s-config arch/lkl/defconfig' % args.type, shell=True)
+    # step 2. LKL (KASAN kernel-wide, edge coverage on the target fs only)
+    stamp = os.path.join(top, 'lkl', '.papora-fstype')
+    last = open(stamp).read().strip() if os.path.exists(stamp) else None
+    if args.c or last != args.type:
+        sh('make -C lkl/tools/lkl clean-conf >/dev/null 2>&1 || true')
+        sh('make -C lkl ARCH=lkl mrproper')
+    open(stamp, 'w').write(args.type)
+    sh('make -C lkl/tools/lkl -j %s KCONFIG=%s kasan=yes CC="%s/ff-gcc/ff-gcc %s" %s/tools/lkl/liblkl.a'
+       % (args.jobs, kconfig, top, src_dir, os.path.realpath(os.path.join(top, 'lkl'))))
 
-  # step 1. compile ff-gcc
-  subprocess.check_call('cd ff-gcc && make', shell=True)
-
-  # step 2. compile lkl
-  # clean if necessary
-  if args.c:
-    subprocess.check_call('make -C lkl/ mrproper', shell=True)
-    subprocess.check_call('make -C lkl/tools/lkl clean', shell=True)
-  
-  # compile and copy source for afl coverage 
-  subprocess.check_call('cd core/afl-image/ && make', shell=True)
-  subprocess.check_call('cd core/afl-image/llvm_mode && env -u CPP -u CC -u MAKEFLAGS -u LDFLAGS LLVM_CONFIG=llvm-config make', shell=True)
-  subprocess.check_call('cp -f core/afl-image/kafl-llvm-rt.o lkl/tools/lkl', shell=True)
-  # compile with instrumenting gcc
-  dir_path = os.path.dirname(os.path.realpath(__file__))
-  subprocess.check_call('make -C lkl/tools/lkl -f Makefile.dev -j 8 CC="%s/ff-gcc/ff-gcc fs/%s"' % (dir_path, args.type), shell=True)
-
-  # step 3. compile core
-  subprocess.check_call('cd core && make', shell=True)
-  # copy object file
-  subprocess.call('mkdir fuzzers', shell=True)
-  subprocess.check_call('mv core/fsfuzz fuzzers/%s-fsfuzz' % args.type, shell=True)
-  subprocess.check_call('mv core/executor fuzzers/%s-executor' % args.type, shell=True)
-  subprocess.check_call('mv core/combined fuzzers/%s-combined' % args.type, shell=True)
-  subprocess.check_call('mv core/poc fuzzers/%s-poc' % args.type, shell=True)
+    # step 3. AFL variants, runtime and executors
+    sh('cd core && make clean-fuzzers && make')
+    os.makedirs('fuzzers', exist_ok=True)
+    for b in ('fsfuzz', 'executor', 'combined', 'poc'):
+        sh('mv core/%s fuzzers/%s-%s' % (b, args.type, b))

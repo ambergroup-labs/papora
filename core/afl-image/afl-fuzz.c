@@ -363,7 +363,7 @@ static inline u32 UR(u32 limit) {
     rand_cnt = (RESEED_RNG / 2) + (seed[1] % RESEED_RNG);
   }
 
-  return random() % limit;
+  return limit ? random() % limit : 0;
 }
 
 /* Shuffle an array of pointers. Might be slightly biased. */
@@ -6501,7 +6501,7 @@ static void sync_fuzzers(char** argv) {
 
       if (st.st_size && st.st_size <= MAX_FILE) {
         u8 fault;
-        u8* mem = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        u8* mem = mmap(0, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
 
         if (mem == MAP_FAILED) PFATAL("Unable to mmap '%s'", path);
 

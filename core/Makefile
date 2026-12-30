@@ -1,4 +1,4 @@
-ALL = image_test create_corpus program_show program_test afl executor combined fsfuzz poc
+ALL = image_test create_corpus program_show program_test afl executor combined fsfuzz poc lkl_mkseed
 CC = gcc
 CFLAGS += -I../lkl/tools/lkl/include -Wall -g -O2 -Wextra \
 	 -Wno-unused-parameter \
@@ -16,7 +16,7 @@ CXXFLAGS_combined.o += -fpermissive
 CXXFLAGS_poc.o += -fpermissive
 
 # specific link flags for our fuzzers
-LDLIBS += -lrt -lpthread
+LDLIBS += -lrt -lpthread -ldl
 
 all: $(ALL)
 
@@ -34,36 +34,45 @@ program_test: program_test.o Image.o Program.o Utils.o Constants.o
 
 afl:
 	make -C afl-image
-	make -C afl-image/llvm_mode
 	make -C afl-syscall 
 	make -C afl-image-syscall 
+
+# PAPORA-7.4: coverage runtime + fork server (no LLVM pass any more)
+kafl-llvm-rt.o: afl-image/llvm_mode/kafl-llvm-rt.o.c
+	$(CC) -O2 -g -w -Iafl-image -c -o $@ $<
+
+clean-fuzzers:
+	rm -f executor combined fsfuzz poc lkl_mkseed executor.o combined.o poc.o kafl-llvm-rt.o
 
 %.o: %.cpp
 	#@echo "append $(CXXFLAGS_$@) for $@"
 	$(CXX) $(CXXFLAGS) $(CXXFLAGS_$@) -fPIC -c -o $@ $<
 
 # executor (CPP)
-executor: executor.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a
+executor: executor.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	# order matters
 	$(CXX) $^ $(LDLIBS) -o $@
 
 # combined (CPP)
-combined: combined.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a
+combined: combined.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	$(CXX) $^ $(LDLIBS) -o $@
 
 # fsfuzz (C)
-fsfuzz: fsfuzz.c ../lkl/tools/lkl/liblkl.a
+fsfuzz: fsfuzz.c ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
 
 # poc (CPP)
-poc: poc.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a
+poc: poc.o Image.o Program.o Utils.o Constants.o ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
 	$(CXX) $(CXXFLAGS) -o $@ $^ -ldl -lrt -pthread
 
-.PHONY: clean
+# seed builder: fills a freshly formatted image through LKL
+lkl_mkseed: lkl_mkseed.c ../lkl/tools/lkl/liblkl.a kafl-llvm-rt.o
+	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
+
+.PHONY: clean clean-fuzzers
 clean:
 	rm -rf *.o
 	rm -rf $(ALL)
 	make -C afl-image clean
-	make -C afl-image/llvm_mode clean
 	make -C afl-syscall clean
 	make -C afl-image-syscall clean
