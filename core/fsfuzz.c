@@ -292,6 +292,8 @@ int main(int argc, char **argv) {
     mount_options = "errors=remount-ro";
   else if (!strcmp(cla.fsimg_type, "ntfs3"))
     mount_options = "acl,force";
+  else if (!strcmp(cla.fsimg_type, "ntfs"))
+    mount_options = "acl";
 
   if (!cla.fsimg_path) {
     __afl_manual_init(&image_buffer, &size);
@@ -315,6 +317,8 @@ int main(int argc, char **argv) {
   //disk.buffer = userfault_init(image_buffer, size);
   //disk.capacity = size;
 
+  lkl_init(&lkl_host_ops);
+
   ret = lkl_disk_add(&disk);
   if (ret < 0) {
     fprintf(stderr, "can't add disk: %s\n", lkl_strerror(ret));
@@ -322,7 +326,7 @@ int main(int argc, char **argv) {
   }
   disk_id = ret;
 
-  lkl_start_kernel(&lkl_host_ops, "mem=128M");
+  lkl_start_kernel("%s", getenv("PAPORA_LKL_CMDLINE") ? getenv("PAPORA_LKL_CMDLINE") : "mem=128M");
 
   __afl_in_trace = 1;
 

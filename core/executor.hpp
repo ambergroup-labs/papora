@@ -342,4 +342,91 @@ long lkl_syscall_nr[] = {
 	291 	// statx
 };
 
+
+/* PAPORA-7.4: programs carry x86_64 syscall numbers. LKL >= 6.x has no legacy
+   path syscalls (open, mkdir, ...): go through the lkl_sys_* helpers, which map
+   them to the *at variants. Everything else uses the generic number table. */
+#include <sys/time.h>
+/* case labels are x86_64 syscall numbers (the LKL headers hide the host's legacy __NR_*) */
+static inline long papora_syscall(long nr, long *p) {
+  switch (nr) {
+    case 2 /* open */:     return lkl_sys_open((const char *)p[0], (int)p[1], (int)p[2]);
+    case 4 /* stat */:     return lkl_sys_stat((const char *)p[0], (struct lkl_stat *)p[1]);
+    case 6 /* lstat */:    return lkl_sys_lstat((const char *)p[0], (struct lkl_stat *)p[1]);
+    case 21 /* access */:   return lkl_sys_access((const char *)p[0], (int)p[1]);
+    case 90 /* chmod */:    return lkl_sys_chmod((const char *)p[0], (mode_t)p[1]);
+    case 86 /* link */:     return lkl_sys_link((const char *)p[0], (const char *)p[1]);
+    case 87 /* unlink */:   return lkl_sys_unlink((const char *)p[0]);
+    case 88 /* symlink */:  return lkl_sys_symlink((const char *)p[0], (const char *)p[1]);
+    case 89 /* readlink */: return lkl_sys_readlink((const char *)p[0], (char *)p[1], (size_t)p[2]);
+    case 82 /* rename */:   return lkl_sys_rename((const char *)p[0], (const char *)p[1]);
+    case 83 /* mkdir */:    return lkl_sys_mkdir((const char *)p[0], (mode_t)p[1]);
+    case 84 /* rmdir */:    return lkl_sys_rmdir((const char *)p[0]);
+    case 235 /* utimes */: {
+      struct timeval *tv = (struct timeval *)p[0 + 1];
+      struct __lkl__kernel_timespec ts[2];
+      if (tv) {
+        ts[0].tv_sec = tv[0].tv_sec; ts[0].tv_nsec = (long)tv[0].tv_usec * 1000;
+        ts[1].tv_sec = tv[1].tv_sec; ts[1].tv_nsec = (long)tv[1].tv_usec * 1000;
+      }
+      return lkl_sys_utimensat(LKL_AT_FDCWD, (const char *)p[0], tv ? ts : NULL, 0);
+    }
+    default:
+      if (nr < 0 || nr >= (long)(sizeof(lkl_syscall_nr) / sizeof(lkl_syscall_nr[0])) ||
+          lkl_syscall_nr[nr] < 0 || lkl_syscall_nr[nr] >= 1024)
+        return -LKL_ENOSYS;
+      return lkl_syscall(lkl_syscall_nr[nr], p);
+  }
+}
+
+
+/* PAPORA-7.4: kernel log ring + dump on fatal errors (written to $PAPORA_PANIC_DIR) */
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#define PAPORA_RING (1 << 16)
+static char papora_ring[PAPORA_RING];
+static size_t papora_ring_len;
+static int papora_verbose;
+static void papora_print(const char *s, int len) {
+  if (papora_verbose) { ssize_t r = write(1, s, len); (void)r; }
+  if (len <= 0) return;
+  if ((size_t)len > PAPORA_RING / 2) { s += len - PAPORA_RING / 2; len = PAPORA_RING / 2; }
+  if (papora_ring_len + len > PAPORA_RING) {
+    memmove(papora_ring, papora_ring + PAPORA_RING / 2, papora_ring_len - PAPORA_RING / 2);
+    papora_ring_len -= PAPORA_RING / 2;
+  }
+  memcpy(papora_ring + papora_ring_len, s, len);
+  papora_ring_len += len;
+}
+static void papora_dump(int sig) {
+  const char *dir = getenv("PAPORA_PANIC_DIR");
+  if (!dir || !papora_ring_len) return;
+  /* signature: last 600 bytes, digits and hex ignored, so identical failures share a file */
+  unsigned h = 5381; size_t from = papora_ring_len > 600 ? papora_ring_len - 600 : 0;
+  for (size_t i = from; i < papora_ring_len; i++) {
+    char c = papora_ring[i];
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == ' ' || c == 'x') continue;
+    h = h * 33 + (unsigned char)c;
+  }
+  char path[512];
+  snprintf(path, sizeof(path), "%s/sig%02d.%08x.log", dir, sig, h);
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) return;
+  ssize_t r = write(fd, papora_ring, papora_ring_len); (void)r;
+  close(fd);
+}
+static void papora_sig(int sig) { papora_dump(sig); signal(sig, SIG_DFL); raise(sig); }
+static void papora_panic(void) { papora_dump(SIGABRT); signal(SIGABRT, SIG_DFL); abort(); }
+static inline void papora_hook_lkl(int printk) {
+  papora_verbose = printk;
+  lkl_host_ops.print = papora_print;
+  lkl_host_ops.panic = papora_panic;
+  signal(SIGSEGV, papora_sig);
+  signal(SIGBUS, papora_sig);
+}
+
 #endif

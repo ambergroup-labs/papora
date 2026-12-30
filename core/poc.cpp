@@ -107,7 +107,7 @@ static void exec_syscall(Program *prog, Syscall *syscall) {
     cnt++;
   }
 
-  ret = lkl_syscall(lkl_syscall_nr[syscall->nr], params);
+  ret = papora_syscall(syscall->nr, params);
   if (syscall->ret_index != -1)
     prog->variables[syscall->ret_index]->value =
         reinterpret_cast<uint8_t *>(ret);
@@ -121,7 +121,7 @@ static void close_active_fds(Program *prog) {
 
   for (int64_t fd_index : prog->active_fds) {
     params[0] = reinterpret_cast<long>(prog->variables[fd_index]->value);
-    lkl_syscall(lkl_syscall_nr[SYS_close], params);
+    papora_syscall(SYS_close, params);
   }
 }
 
@@ -183,7 +183,9 @@ int load_seed_image(void) {
   int ifd = open(cla.mutate_path, O_RDWR | O_CREAT, 0666);
 
   image_file_size = st.st_size;
-  if (sendfile(ifd, sfd, NULL, image_file_size) < 0) {
+  struct stat mst;
+  bool keep = getenv("PAPORA_KEEP_STATE") && !fstat(ifd, &mst) && (size_t)mst.st_size == image_file_size;
+  if (!keep && sendfile(ifd, sfd, NULL, image_file_size) < 0) {
     fprintf(stderr, "can't sendfile from %s to %s: %s\n", cla.fsimg_path,
     cla.mutate_path, strerror(errno));
     return -1;
@@ -259,6 +261,16 @@ int main(int argc, char **argv) {
   const char *mount_options = NULL;
   if (!strcmp(cla.fsimg_type, "ntfs3"))
     mount_options = "acl,force";
+  else if (!strcmp(cla.fsimg_type, "ntfs"))
+    mount_options = "acl";
+  else if (!strcmp(cla.fsimg_type, "exfat"))
+    mount_options = NULL;
+  else if (!strcmp(cla.fsimg_type, "hfsplus"))
+    mount_options = NULL;
+  else if (!strcmp(cla.fsimg_type, "udf"))
+    mount_options = NULL;
+  else if (!strcmp(cla.fsimg_type, "f2fs"))
+    mount_options = "acl,user_xattr,background_gc=off,nodiscard,noflush_merge";
   else {
     fprintf(stderr, "please specify supported file system type: [ntfs3]\n");
     return -1;
@@ -267,7 +279,7 @@ int main(int argc, char **argv) {
   if (setup_wrapper() < 0) return -1;
   if (load_seed_image() < 0) return -1;
   if (write_to_testcase() < 0) return -1;
-  if (!cla.printk) lkl_host_ops.print = NULL;
+  papora_hook_lkl(cla.printk);
 
   __afl_manual_init(NULL, NULL);
   disk.fd = open(cla.mutate_path, O_RDWR);
@@ -278,6 +290,8 @@ int main(int argc, char **argv) {
   }
   disk.ops = NULL;
 
+  lkl_init(&lkl_host_ops);
+
   ret = lkl_disk_add(&disk);
   if (ret < 0) {
     fprintf(stderr, "can't add disk: %s\n", lkl_strerror(ret));
@@ -286,7 +300,7 @@ int main(int argc, char **argv) {
   }
   disk_id = ret;
 
-  lkl_start_kernel(&lkl_host_ops, "mem=128M");
+  lkl_start_kernel("kasan.fault=panic panic_on_warn=1 %s", getenv("PAPORA_LKL_CMDLINE") ? getenv("PAPORA_LKL_CMDLINE") : "mem=128M");
 
   __afl_in_trace = 1;
 
