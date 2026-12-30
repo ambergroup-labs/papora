@@ -1,17 +1,16 @@
 # Papora on Linux v7.4
 
-The `lkl` submodule is still pinned at Linux 6.0. To fuzz v7.4, build an LKL tree for it with
-`make-lkl-7.4.sh` and use that as `lkl/`. Supported targets: ntfs3, ntfs, exfat, f2fs, hfsplus, udf.
+The `lkl` submodule is an LKL tree based on Linux v7.4. Supported targets: ntfs3, ntfs, exfat, f2fs, hfsplus, udf.
 
 Tested on Ubuntu 24.04 with gcc 13. clang, LLVM and python2 are no longer needed.
 
 ## Build and run
 
-    git clone https://github.com/ambergroup-labs/papora && cd papora
-    ./linux-7.4/make-lkl-7.4.sh /work      # -> /work/lkl-7.4 (needs git, wget, patch)
-    rmdir lkl && ln -s /work/lkl-7.4 lkl
+    git clone --recursive https://github.com/ambergroup-labs/papora && cd papora
     ./compile -t ntfs3                     # fuzzers/ntfs3-{fsfuzz,executor,combined,poc}
     make -C fs/ntfs3                       # image wrapper
+
+In an existing clone, run `git submodule update --init` after pulling.
 
 `./compile` cleans the kernel tree when the target changes, so give each target you fuzz at the same
 time its own copy of the papora tree **and** of the kernel tree. Do not reuse an `input*` directory for
@@ -52,7 +51,8 @@ testcase alone often does not reproduce. afl-fuzz therefore saves the pre-run im
 
 ## LKL for v7.4
 
-`make-lkl-7.4.sh <workdir>` takes the LKL delta against vanilla v6.18 (arch/lkl, tools/lkl,
+The submodule was made with `make-lkl-7.4.sh`; you only need the script to recreate or update that tree.
+`make-lkl-7.4.sh <workdir>` (needs git, wget and patch) takes the LKL delta against vanilla v6.18 (arch/lkl, tools/lkl,
 ~40 core files), applies it to vanilla v7.4 and fixes the API drift:
 
 | edit | what changed between 6.18 and 7.4 |
