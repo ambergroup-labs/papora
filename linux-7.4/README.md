@@ -137,6 +137,23 @@ on an unmodified kernel.
 
 ## Image wrappers
 
+### NTFS (ntfs3 and ntfs)
+
+Metadata = boot sector, every in-use MFT record (found by walking the `$MFT` data runs, so a
+fragmented MFT works), the index allocation blocks of every directory, and the clusters of other
+non-resident metadata attributes (bitmaps, attribute lists, security descriptors, reparse points,
+extended attributes; at most 64 KB each). Of the system files' data only what is metadata is taken:
+`$MFTMirr`, `$AttrDef`, `$Bitmap`, the first 16 KB of `$Secure:$SDS` and the first four pages of
+`$LogFile`. After mutation the update sequence of MFT records, index blocks and log pages is
+repaired, and the boot sector name and sector size are forced back.
+
+Not covered: file contents (including compressed and sparse data), `$UpCase`, the rest of `$LogFile`
+and of `$SDS`, and MFT records that are not in use.
+
+`PAPORA_NTFS_PARSER=legacy` selects the original parser, which takes MFT records 0-11 only (the
+system files) and all of `$SDS`. The two produce different test-case layouts: set it for afl-fuzz
+and for `<fs>-poc` alike when you resume or reproduce a campaign started before this parser.
+
 ### exFAT
 
 Metadata = main boot region (12 sectors), the FAT, allocation bitmap, up-case table, and every

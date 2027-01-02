@@ -2,6 +2,7 @@
 #define FS_FUZZ_NTFS_FUZZER_HH
 
 #include <map>
+#include <vector>
 
 #include "fsfuzzer.hh"
 #include "ntfs.hh"
@@ -16,9 +17,11 @@ struct Rec_Handler {
 
 enum REC_TYPE { 
   TYPE_BOOT,
-  TYPE_MFT,
-  TYPE_ATTR,
-  TYPE_UNKNOWN
+  TYPE_MFT,   // whole MFT records: update sequence repaired per record
+  TYPE_ATTR,  // raw clusters of a non-resident attribute
+  TYPE_UNKNOWN,
+  TYPE_INDX,  // index allocation blocks: update sequence repaired per block
+  TYPE_LOG    // $LogFile pages: update sequence repaired per page
 };
 
 struct Meta_Rec {
@@ -48,6 +51,14 @@ class ntfs_fuzzer : public fsfuzzer {
  private:
   void ntfs_parse_boot_sector(BootSector *sb);
   void ntfs_parse_mft_rec(RECORD_NUM);
+  // every in-use MFT record plus the metadata its attributes point to
+  bool ntfs_parse_all_records();
+  bool attr_runs(const uint8_t *rec_end, const NonResidentAttributeHeader *attr,
+                 std::vector<extent_t> &out);
+  void save_attr_extents(const std::vector<extent_t> &runs, uint64_t cap,
+                         uint64_t unit, REC_TYPE rec_type, RECORD_NUM mft_id,
+                         ATTR_TYPE attr_type);
+  bool claim(uint64_t off, uint64_t len);
   void save_meta_rec(uint64_t off_to_image, uint64_t len,
                      REC_TYPE rec_type = TYPE_UNKNOWN, RECORD_NUM mft_id = MFT_REC_LAST, 
 		     ATTR_TYPE attr_type = ATTR_END) {
@@ -61,7 +72,7 @@ class ntfs_fuzzer : public fsfuzzer {
 
     for (auto &rec : metadata_rec) {
       LOGD("rec: type: %d, offset_to_image: %lx, offset_to_meta_file: %lx\n", 
-		      rec.type, rec.offset_to_image, rec.offset_to_meta_file);
+		      rec.rec_type, rec.offset_to_image, rec.offset_to_meta_file);
       if (write(meta_image_fd, (char *)image_buffer_ + rec.offset_to_image,
                 rec.length) != rec.length)
         return false;
@@ -85,6 +96,10 @@ class ntfs_fuzzer : public fsfuzzer {
   uint8_t sectors_per_cluster;
   uint32_t bytes_per_cluster;
   uint32_t bytes_per_mft_rec;
+  uint32_t bytes_per_index_rec;
+
+  // sectors already part of the metadata, so no byte is extracted twice
+  std::vector<bool> claimed;
 
   // MFT information
   uint64_t mft_offset;

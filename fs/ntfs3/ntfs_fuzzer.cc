@@ -1,5 +1,8 @@
 #include <map>
 #include <set>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 #include "ntfs.hh"
@@ -134,6 +137,192 @@ void ntfs_fuzzer::ntfs_parse_mft_rec(RECORD_NUM idx) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Full parser: every in-use MFT record and the metadata its attributes point to
+//
+// The original parser above extracts MFT records 0-11 only, i.e. the system
+// files. The records of ordinary files and directories, and the index blocks
+// of every directory but the root, were never part of the test case, so they
+// were never mutated. It also extracted all of $Secure:$SDS (88% of the test
+// case for a small seed).
+//
+// This parser walks the $MFT data runs (the MFT may be fragmented), takes every
+// record that is in use, and follows its non-resident attributes:
+//   index allocation            -> index blocks, update sequence repaired
+//   bitmap, attribute list, security descriptor, reparse point, EA, ...
+//                               -> raw clusters, capped
+//   unnamed/named data          -> only for system files whose data is
+//                                  metadata ($MFTMirr, $LogFile head, $AttrDef,
+//                                  $Bitmap, head of $Secure:$SDS)
+// File contents are not metadata and stay out.
+// ---------------------------------------------------------------------------
+
+#define CAP_ATTR (64 * 1024)    // per non-resident metadata attribute
+#define CAP_INDEX (256 * 1024)  // per directory index allocation
+#define CAP_SDS (16 * 1024)     // head of $Secure:$SDS (the descriptors in use)
+#define CAP_LOG (4 * 4096)      // $LogFile: two restart pages + two log pages
+#define LOG_PAGE 4096
+
+// Mark [off, off+len) as extracted. False if it is outside the image or any
+// sector of it was extracted before (two attributes claiming the same clusters).
+bool ntfs_fuzzer::claim(uint64_t off, uint64_t len) {
+  if (!len || off > image_size_ || len > image_size_ - off) return false;
+  uint64_t first = off / SECTOR_SIZE, last = (off + len - 1) / SECTOR_SIZE;
+  for (uint64_t s = first; s <= last; s++)
+    if (claimed[s]) return false;
+  for (uint64_t s = first; s <= last; s++) claimed[s] = true;
+  return true;
+}
+
+// Decode the run list of a non-resident attribute into (byte offset, byte
+// length) extents on the image. Sparse runs are skipped. False if malformed.
+bool ntfs_fuzzer::attr_runs(const uint8_t *rec_end,
+                            const NonResidentAttributeHeader *attr,
+                            std::vector<extent_t> &out) {
+  const uint8_t *a = (const uint8_t *)attr;
+  if (a + sizeof(NonResidentAttributeHeader) > rec_end) return false;
+  const uint8_t *attr_end = a + attr->length;
+  if (attr_end > rec_end || attr->dataRunsOffset >= attr->length) return false;
+  const uint8_t *p = a + attr->dataRunsOffset;
+  int64_t lcn = 0;
+
+  while (p < attr_end && *p) {
+    unsigned len_bytes = *p & 0xf, off_bytes = *p >> 4;
+    if (!len_bytes || len_bytes > 8 || off_bytes > 8 ||
+        p + 1 + len_bytes + off_bytes > attr_end)
+      return false;
+    uint64_t length = 0;
+    for (unsigned i = 0; i < len_bytes; i++)
+      length |= (uint64_t)p[1 + i] << (i * 8);
+    if (off_bytes) {
+      int64_t delta = 0;
+      for (unsigned i = 0; i < off_bytes; i++)
+        delta |= (int64_t)p[1 + len_bytes + i] << (i * 8);
+      if (off_bytes < 8 && (delta & ((int64_t)1 << (off_bytes * 8 - 1))))
+        delta |= ~(((int64_t)1 << (off_bytes * 8)) - 1);  // sign extend
+      lcn += delta;
+      if (lcn < 0 || !length ||
+          (uint64_t)lcn > image_size_ / bytes_per_cluster ||
+          length > image_size_ / bytes_per_cluster - (uint64_t)lcn)
+        return false;
+      out.push_back(extent_t((uint64_t)lcn * bytes_per_cluster,
+                             length * bytes_per_cluster));
+    }
+    p += 1 + len_bytes + off_bytes;
+  }
+  return true;
+}
+
+// Add the first `cap` bytes of an attribute's clusters to the metadata, in
+// whole multiples of `unit` so that blocks with an update sequence stay whole.
+void ntfs_fuzzer::save_attr_extents(const std::vector<extent_t> &runs,
+                                    uint64_t cap, uint64_t unit,
+                                    REC_TYPE rec_type, RECORD_NUM mft_id,
+                                    ATTR_TYPE attr_type) {
+  uint64_t left = cap;
+  for (auto &run : runs) {
+    uint64_t len = run.second < left ? run.second : left;
+    len -= len % unit;
+    if (!len) break;
+    if (claim(run.first, len))
+      save_meta_rec(run.first, len, rec_type, mft_id, attr_type);
+    left -= len;
+  }
+}
+
+bool ntfs_fuzzer::ntfs_parse_all_records() {
+  const uint8_t *img = U8P(image_buffer_);
+  uint32_t rs = bytes_per_mft_rec;
+
+  if (!rs || rs % SECTOR_SIZE || !bytes_per_cluster ||
+      mft_offset > image_size_ || rs > image_size_ - mft_offset)
+    return false;
+  if (!bytes_per_index_rec || bytes_per_index_rec % SECTOR_SIZE)
+    bytes_per_index_rec = 4096;
+
+  // 1. where the MFT is: the unnamed $DATA of record 0
+  std::vector<extent_t> mft_runs;
+  {
+    const uint8_t *r = img + mft_offset, *end = r + rs;
+    const FileRecordHeader *h = (const FileRecordHeader *)r;
+    if (h->magic != NTFS_FILE_SIGNATURE) return false;
+    const uint8_t *a = r + h->firstAttributeOffset;
+    while (a + sizeof(AttributeHeader) <= end) {
+      const AttributeHeader *ah = (const AttributeHeader *)a;
+      if (ah->attributeType == ATTR_END || ah->length < sizeof(AttributeHeader) ||
+          a + ah->length > end)
+        break;
+      if (ah->attributeType == ATTR_DATA && ah->nonResident && !ah->nameLength) {
+        if (!attr_runs(end, (const NonResidentAttributeHeader *)a, mft_runs))
+          return false;
+        break;
+      }
+      a += ah->length;
+    }
+  }
+  if (mft_runs.empty() || mft_runs[0].first != mft_offset) return false;
+
+  claimed.assign(image_size_ / SECTOR_SIZE + 1, false);
+  claim(0, SECTOR_SIZE);  // boot sector, saved by ntfs_parse_boot_sector()
+
+  // 2. every in-use record, then what its attributes point to
+  uint32_t recno = 0;
+  for (auto &run : mft_runs) {
+    for (uint64_t off = run.first; off + rs <= run.first + run.second;
+         off += rs, recno++) {
+      const uint8_t *r = img + off, *end = r + rs;
+      const FileRecordHeader *h = (const FileRecordHeader *)r;
+      if (h->magic != NTFS_FILE_SIGNATURE || !(h->flags & 1)) continue;
+      if (!claim(off, rs)) continue;
+      RECORD_NUM id = (RECORD_NUM)recno;
+      save_meta_rec(off, rs, TYPE_MFT, id);
+
+      const uint8_t *a = r + h->firstAttributeOffset;
+      while (a + sizeof(AttributeHeader) <= end) {
+        const AttributeHeader *ah = (const AttributeHeader *)a;
+        if (ah->attributeType == ATTR_END ||
+            ah->length < sizeof(AttributeHeader) || a + ah->length > end)
+          break;
+        if (ah->nonResident) {
+          ATTR_TYPE type = (ATTR_TYPE)ah->attributeType;
+          uint64_t cap = 0, unit = SECTOR_SIZE;
+          REC_TYPE rt = TYPE_ATTR;
+
+          if (type == ATTR_ALLOC) {
+            cap = CAP_INDEX, unit = bytes_per_index_rec, rt = TYPE_INDX;
+          } else if (type == ATTR_DATA) {
+            switch (recno) {
+            case MFT_REC_MIRR:  // copies of the first MFT records
+              cap = 16 * (uint64_t)rs, unit = rs, rt = TYPE_MFT;
+              break;
+            case MFT_REC_LOG:
+              cap = CAP_LOG, unit = LOG_PAGE, rt = TYPE_LOG;
+              break;
+            case MFT_REC_ATTR:
+            case MFT_REC_BITMAP:
+              cap = CAP_ATTR;
+              break;
+            case MFT_REC_SECURE:
+              cap = CAP_SDS;
+              break;
+            default:  // $MFT itself, $Boot, $BadClus, $UpCase, file contents
+              break;
+            }
+          } else {
+            cap = CAP_ATTR;
+          }
+
+          std::vector<extent_t> runs;
+          if (cap && attr_runs(end, (const NonResidentAttributeHeader *)a, runs))
+            save_attr_extents(runs, cap, unit, rt, id, type);
+        }
+        a += ah->length;
+      }
+    }
+  }
+  return true;
+}
+
 ntfs_fuzzer::ntfs_fuzzer() : fsfuzzer("ntfs") {
   cur_off = 0;
   memset(meta_rec, 0, sizeof(meta_rec));
@@ -247,6 +436,26 @@ void ntfs_fuzzer::fix_checksum(Meta_Rec &rec, const void *meta_buffer, size_t me
     #endif
   }
 
+  if (rec.rec_type == TYPE_INDX || rec.rec_type == TYPE_LOG) {
+    // Same multi-sector protection as MFT records: the last two bytes of every
+    // sector must equal the update sequence number stored in the block. A log
+    // page is only repaired while it still has a log signature, because the
+    // page size is an assumption there.
+    uint32_t unit = rec.rec_type == TYPE_INDX ? bytes_per_index_rec : LOG_PAGE;
+    for (uint8_t *blk = buf; blk + unit <= end; blk += unit) {
+      uint32_t magic = *(uint32_t *)blk;
+      if (rec.rec_type == TYPE_LOG && magic != NTFS_RSTR_SIGNATURE &&
+          magic != NTFS_RCRD_SIGNATURE)
+        continue;
+      uint16_t usa_off = *U16P(blk + 4);
+      if ((uint32_t)usa_off + sizeof(uint16_t) > unit) continue;
+      uint16_t usn = *U16P(blk + usa_off);
+      for (uint32_t j = 1; j <= unit / bytes_per_sector; j++)
+        *U16P(blk + bytes_per_sector * j - sizeof(uint16_t)) = usn;
+    }
+    return;
+  }
+
   if (rec.rec_type == TYPE_ATTR) {
     switch(rec.mft_id) {
     // TODO: fixup values for ATTR_ALLOC
@@ -295,6 +504,10 @@ void ntfs_fuzzer::ntfs_parse_boot_sector(BootSector *boot) {
       boot->clustersPerFileRecord < 0
           ? 1 << (-boot->clustersPerFileRecord)
           : boot->clustersPerFileRecord * this->bytes_per_cluster;
+  this->bytes_per_index_rec =
+      boot->clustersPerIndexBlock < 0
+          ? 1 << (-boot->clustersPerIndexBlock)
+          : boot->clustersPerIndexBlock * this->bytes_per_cluster;
   this->mft_offset = boot->mftStart * this->bytes_per_cluster;
   // print_boot_sector(this);
 }
@@ -334,11 +547,24 @@ void ntfs_fuzzer::compress(const char *in_path, void *buffer,
   BootSector *boot = (BootSector *)malloc(SECTOR_SIZE);
   ntfs_parse_boot_sector(boot);
 
-  // parse each meta data rec
-  for (int i = 0; i < MFT_REC_LAST; i++) {
-    if (meta_rec[i].handler != NULL) {
-      // special syntax for calling class member function pointer
-      (this->*(meta_rec[i].handler))(i);
+  // Full parser by default. PAPORA_NTFS_PARSER=legacy selects the original
+  // one (system records 0-11 only), which is needed to load test cases made
+  // with it: the two produce different metadata layouts.
+  const char *which = getenv("PAPORA_NTFS_PARSER");
+  bool legacy = which && !strcmp(which, "legacy");
+  if (!legacy && !ntfs_parse_all_records()) {
+    fprintf(stderr, "[ntfs] cannot walk the MFT of %s, using the legacy parser\n", in_path);
+    metadata_rec.resize(1);  // keep the boot sector
+    cur_off = SECTOR_SIZE;
+    legacy = true;
+  }
+  if (legacy) {
+    // parse each meta data rec
+    for (int i = 0; i < MFT_REC_LAST; i++) {
+      if (meta_rec[i].handler != NULL) {
+        // special syntax for calling class member function pointer
+        (this->*(meta_rec[i].handler))(i);
+      }
     }
   }
 
