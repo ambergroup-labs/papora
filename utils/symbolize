@@ -1,0 +1,7 @@
+#!/bin/bash
+# Resolve the backtrace of a hang log written by the watchdog (PAPORA_HANG_MS).
+# usage: symbolize <executor binary> <panics/hang.*.log>
+[ $# -eq 2 ] || { echo "usage: $0 <executor binary> <hang log>"; exit 1; }
+grep -a -E '^ #[0-9]+ 0x[0-9a-f]+$' "$2" | while read -r n addr; do
+  printf '%s %s\n' "$n" "$(addr2line -f -i -p -e "$1" "$addr" | tr '\n' ' ')"
+done

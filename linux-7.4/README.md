@@ -39,6 +39,9 @@ Environment variables:
 * `PAPORA_LKL_CMDLINE`: kernel command line (default `mem=128M`).
 * `PAPORA_PANIC_DIR`: directory that receives the kernel log of runs that die, one file per distinct
   failure.
+* `PAPORA_HANG_MS`: real time in ms after which a running test case writes `hang.<id>.log` to
+  `PAPORA_PANIC_DIR`: the kernel log so far and a backtrace of where the kernel is. The run goes on,
+  so afl-fuzz still records the hang. `utils/fuzz.sh` sets it to 80% of `TMOUT`. Off when unset.
 * `PAPORA_CRASH_IMGS`: how many crash/hang images each instance keeps (default 30).
 * `PAPORA_KEEP_STATE=1`: `<fs>-poc` replays on the image given with `-g` instead of resetting it.
 * `PAPORA_NO_WARMUP=1`: skip the warm-up mount in the fork server (see below).
@@ -70,7 +73,14 @@ fork server starts. A test case costs a `fork()`, the mount, the program and the
 * **Hangs.** If every kernel thread is blocked and no timer is armed, the run aborts at once with
   `papora-host: deadlock`. The configs enable the hung-task detector with panic, so a task stuck
   for 120 virtual seconds ends the run with a kernel report instead of waiting for the afl-fuzz
-  timeout. Busy loops still need the timeout.
+  timeout. Busy loops still need the timeout; the hang watchdog (`PAPORA_HANG_MS`) records where
+  they spin. One log is kept per distinct call chain, so `panics/hang.*.log` is also a list of the
+  distinct hangs. Resolve a backtrace with
+
+      utils/symbolize fuzzers/<fs>-combined panics/hang.<id>.log
+
+  To get the log for one saved hang, replay it with `PAPORA_HANG_MS` and `PAPORA_PANIC_DIR` set
+  under `<fs>-poc`. A slow but finite test case also produces a log; compare with a longer timeout.
 
 `utils/fsrv-bench` drives an executor through the fork-server protocol without afl-fuzz:
 

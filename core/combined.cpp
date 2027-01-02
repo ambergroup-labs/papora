@@ -168,6 +168,7 @@ int main(int argc, char **argv) {
   }
 
   papora_fork_point(start_forkserver, cla.fsimg_type, mount_options);
+  papora_watchdog_arm();
 
   __afl_in_trace = 1;
 

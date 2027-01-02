@@ -421,6 +421,85 @@ static void papora_dump(int sig) {
 }
 static void papora_sig(int sig) { papora_dump(sig); signal(sig, SIG_DFL); raise(sig); }
 static void papora_panic(void) { papora_dump(SIGABRT); signal(SIGABRT, SIG_DFL); abort(); }
+
+/* Hang watchdog. A test case that runs into the afl-fuzz timeout is killed with
+   SIGKILL and leaves nothing behind. With PAPORA_HANG_MS set, a real-time alarm
+   fires first and records where the kernel is: the kernel log so far plus a
+   frame-pointer backtrace, written to $PAPORA_PANIC_DIR/hang.<id>.log (one file
+   per distinct call chain). The run is not stopped, so afl-fuzz still counts
+   it as a hang. Resolve the addresses with utils/symbolize. */
+#include <sys/time.h>
+#include <ucontext.h>
+extern char __executable_start;
+static int papora_probe[2] = {-1, -1};
+static long papora_hang_ms;
+/* Writing to a pipe fails with EFAULT instead of faulting when the memory is
+   not readable. */
+static int papora_readable(const void *p) {
+  char sink[16];
+  if (papora_probe[1] < 0 || write(papora_probe[1], p, 16) != 16) return 0;
+  ssize_t r = read(papora_probe[0], sink, 16); (void)r;
+  return 1;
+}
+static void papora_hang(int, siginfo_t *, void *ucv) {
+  unsigned long pc[24];
+  int n = 0;
+#if defined(__x86_64__)
+  ucontext_t *uc = (ucontext_t *)ucv;
+  pc[n++] = uc->uc_mcontext.gregs[REG_RIP];
+  unsigned long *fp = (unsigned long *)uc->uc_mcontext.gregs[REG_RBP];
+  while (n < 24 && fp && !((unsigned long)fp & 7) && papora_readable(fp)) {
+    unsigned long ret = fp[1], *next = (unsigned long *)fp[0];
+    if (!ret) break;
+    pc[n++] = ret;
+    if (next <= fp || (unsigned long)next - (unsigned long)fp > (1UL << 20)) break;
+    fp = next;
+  }
+#endif
+  /* addresses relative to the load base, so they do not depend on ASLR */
+  unsigned long base = (unsigned long)&__executable_start;
+  if (base == 0x400000) base = 0; /* not a PIE: addr2line wants them as they are */
+  /* The handler may have interrupted papora_print(), so the text is built here
+     and the log ring is only read. */
+  char txt[1024];
+  int len = snprintf(txt, sizeof(txt), "papora: hang watchdog after %ld ms, backtrace:\n", papora_hang_ms);
+  unsigned h = 5381;
+  for (int i = 0; i < n; i++) {
+    len += snprintf(txt + len, sizeof(txt) - len, " #%02d 0x%lx\n", i, pc[i] - base);
+    /* the innermost frames move around inside a loop: identify by the callers */
+    if (i >= 2 && i < 8) h = h * 33 + (unsigned)(pc[i] - base);
+  }
+  ssize_t r;
+  if (papora_verbose) { r = write(1, txt, len); (void)r; }
+  const char *dir = getenv("PAPORA_PANIC_DIR");
+  if (!dir) return;
+  char path[512];
+  snprintf(path, sizeof(path), "%s/hang.%08x.log", dir, h);
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) return;
+  size_t ring = papora_ring_len <= PAPORA_RING ? papora_ring_len : PAPORA_RING;
+  r = write(fd, papora_ring, ring); (void)r;
+  r = write(fd, txt, len); (void)r;
+  close(fd);
+}
+/* Call in the process that runs the test case, right before the mount. */
+static inline void papora_watchdog_arm(void) {
+  const char *ms = getenv("PAPORA_HANG_MS");
+  papora_hang_ms = ms ? atol(ms) : 0;
+  if (papora_hang_ms <= 0) return;
+  if (pipe(papora_probe) < 0) return;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = papora_hang;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigaction(SIGALRM, &sa, NULL);
+  struct itimerval it;
+  memset(&it, 0, sizeof(it));
+  it.it_value.tv_sec = papora_hang_ms / 1000;
+  it.it_value.tv_usec = (papora_hang_ms % 1000) * 1000;
+  setitimer(ITIMER_REAL, &it, NULL);
+}
+
 static inline void papora_hook_lkl(int printk) {
   papora_verbose = printk;
   lkl_host_ops.print = papora_print;

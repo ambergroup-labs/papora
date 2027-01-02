@@ -2,13 +2,15 @@ ALL = image_test create_corpus program_show program_test afl executor combined f
 CC = gcc
 CFLAGS += -I../lkl/tools/lkl/include -Wall -g -O2 -Wextra \
 	 -Wno-unused-parameter \
-	 -Wno-missing-field-initializers -fno-strict-aliasing
+	 -Wno-missing-field-initializers -fno-strict-aliasing \
+	 -fno-omit-frame-pointer
 CXX ?= g++
 CXXFLAGS = -std=c++11 -g
 CXXFLAGS += -fPIC -I../lkl/tools/lkl/include \
 	 -Wall -g -O2 -Wextra \
 	 -Wno-unused-parameter \
-	 -Wno-missing-field-initializers -fno-strict-aliasing -pthread
+	 -Wno-missing-field-initializers -fno-strict-aliasing -pthread \
+	 -fno-omit-frame-pointer
 
 # specific c++ flags for our fuzzers
 CXXFLAGS_executor.o += -fpermissive

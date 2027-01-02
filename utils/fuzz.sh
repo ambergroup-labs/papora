@@ -13,6 +13,9 @@ case $FST in hfsplus|udf) export PAPORA_CRASH_IMGS=100;; esac   # 2 MB images
 export AFL_SKIP_CRASHES=1 AFL_FAST_CAL=1 AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 AFL_NO_AFFINITY=1
 IMGDIR=${IMGDIR:-/dev/shm}; [ -d "$IMGDIR" ] && [ -w "$IMGDIR" ] || IMGDIR=images
 TMOUT=${TMOUT:-1000}
+# kernel logs of crashes and, shortly before the timeout, of hangs (utils/symbolize reads them)
+export PAPORA_PANIC_DIR=${PAPORA_PANIC_DIR:-$PWD/panics} PAPORA_HANG_MS=${PAPORA_HANG_MS:-$((TMOUT * 8 / 10))}
+mkdir -p "$PAPORA_PANIC_DIR"
 mkdir -p output logs ./-   # "./-": afl writes <in_dir>/seed.meta even for in-place resume (-i -)
 for i in $(seq $S $((N-1))); do
   pgrep -f "[-]S $FST-$i " >/dev/null && continue   # already running

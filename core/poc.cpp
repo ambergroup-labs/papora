@@ -319,6 +319,7 @@ int main(int argc, char **argv) {
     return -1;
   }
 
+  papora_watchdog_arm();
   __afl_in_trace = 1;
 
   ret = papora_mount(cla.fsimg_type, 0, mount_options);
